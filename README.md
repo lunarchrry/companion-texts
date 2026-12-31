@@ -9,10 +9,14 @@ and voice, but in a companion role: in your corner, never guilt-tripping.
 
 1. In Lumiverse: **drawer → Extensions → Add Extension → Install from Source**, paste this
    repository's URL, then **Install**.
-2. Flip **Enable**, then grant **Generation** (required), **Characters** (to pick one of your
-   cards) and **Push notification** (optional, for texts while the app is in the background).
-3. Open the **Texts** tab in the drawer → **Settings** → choose a character card or describe a
-   custom companion, and say what they should call you.
+2. Flip **Enable**, then open the **Texts** tab in the drawer → **Settings**. Lumiverse never
+   switches an extension's permissions on by itself, so the top of Settings lists what is off —
+   **Allow texting** (required), **Allow card access** (to pick one of your cards) and
+   **Allow notifications** (optional, for texts while the app is in the background). Each one opens
+   Lumiverse's own permission dialog, once. The same switches are under
+   **Extensions → Companion Texts → Permissions → Enable All**.
+3. Still in **Settings**: choose a character card or describe a custom companion, and say what
+   they should call you. They text you first from there.
 
 ## What it does
 

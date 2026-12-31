@@ -111,6 +111,10 @@ function companionConfigured(state) {
   return c.customName.trim().length > 0;
 }
 
+// src/shared/types.ts
+var MIN_PROACTIVE_GAP_MS = 8 * 60000;
+var PRIVILEGED_NEEDED = ["generation", "characters", "push_notification"];
+
 // src/frontend/ui.ts
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -206,6 +210,114 @@ function fmtDuration(ms) {
   return `${h2} h${min % 60 ? ` ${min % 60} min` : ""}`;
 }
 
+// src/frontend/permissions.ts
+var INFO = {
+  generation: {
+    title: "Texting is off",
+    why: "They can't text you or answer back until this is allowed.",
+    action: "Allow texting",
+    reason: "So your companion can text you and reply to your messages."
+  },
+  characters: {
+    title: "Card access is off",
+    why: "Needed to pick one of your character cards as the companion.",
+    action: "Allow card access",
+    reason: "To pick one of your character cards as the companion."
+  },
+  push_notification: {
+    title: "Notifications are off",
+    why: "Texts only arrive while the app is open on screen.",
+    action: "Allow notifications",
+    reason: "To bring their texts to your notifications when the app is in the background."
+  }
+};
+function missingPermissions(store) {
+  return PRIVILEGED_NEEDED.filter((p) => store.perms[p] === false && (p !== "push_notification" || !!store.state?.nudges.push));
+}
+function loadPermissions(store) {
+  store.request("get_permissions").then((res) => {
+    const data = res.data ?? {};
+    const granted = new Set(Array.isArray(data.granted) ? data.granted.map(String) : []);
+    store.perms = Object.fromEntries(PRIVILEGED_NEEDED.map((p) => [p, granted.has(p)]));
+  }).catch(() => {}).finally(() => {
+    store.permsLoaded = true;
+    store.bump();
+  });
+}
+function loadCards(store) {
+  store.request("list_characters").then((res) => {
+    const data = res.data ?? {};
+    store.cards = Array.isArray(data.items) ? data.items : [];
+    store.cardsPermission = !!data.permission;
+    store.cardsError = data.error ?? null;
+  }).catch((err) => {
+    store.cards = [];
+    store.cardsPermission = false;
+    store.cardsError = err.message;
+  }).finally(() => {
+    store.cardsLoaded = true;
+    store.bump();
+  });
+}
+function refreshAccess(store) {
+  loadPermissions(store);
+  loadCards(store);
+}
+async function allowPermission(store, perm, busy) {
+  const ctx = store.ctx;
+  const info = INFO[perm];
+  const request = ctx.permissions?.request?.bind(ctx.permissions);
+  if (busy)
+    busy.setAttribute("disabled", "");
+  let ok = false;
+  try {
+    if (!request) {
+      openExtensionsPanel(ctx);
+    } else {
+      await request([perm], { reason: info?.reason });
+      ok = true;
+    }
+  } catch (err) {
+    if (!/denied by user/i.test(String(err)))
+      openExtensionsPanel(ctx);
+  } finally {
+    if (busy)
+      busy.removeAttribute("disabled");
+  }
+  if (ok)
+    store.send("access_changed");
+  refreshAccess(store);
+  return ok;
+}
+function openExtensionsPanel(ctx) {
+  const fallback = () => ctx.events.emit("open-settings", { view: "extensions" });
+  try {
+    const surfaces = ctx.host.surfaces;
+    const tab = surfaces?.list(["settings_tab"]).find((s) => s.id === "extensions");
+    if (!surfaces || !tab)
+      return fallback();
+    Promise.resolve(surfaces.invoke({ kind: "settings_tab", id: tab.id })).catch(fallback);
+  } catch {
+    fallback();
+  }
+}
+function permissionSection(store) {
+  const missing = missingPermissions(store);
+  if (!missing.length)
+    return null;
+  const box = h("div", { class: "ct-section ct-perms" }, h("h4", {}, "Permissions"));
+  const manage = button("Manage in Extensions", { class: "ct-link" }, "Manage in Extensions");
+  manage.addEventListener("click", () => openExtensionsPanel(store.ctx));
+  for (const perm of missing) {
+    const info = INFO[perm];
+    const allow = button(info.action, { class: "ct-btn primary" }, info.action);
+    allow.addEventListener("click", () => void allowPermission(store, perm, allow));
+    box.append(h("div", { class: "ct-card ct-perm", "data-perm": perm }, h("div", { class: "ct-grow" }, h("div", { class: "ct-name", style: "font-size:14px" }, info.title), h("p", { class: "ct-hint", style: "margin:2px 0 0" }, info.why)), allow));
+  }
+  box.append(h("p", { class: "ct-hint", style: "margin:6px 0 0" }, "Lumiverse asks before an extension may text, read cards or notify. You only do this once. ", manage));
+  return box;
+}
+
 // src/frontend/thread.ts
 function mountThread(store, opts) {
   const header = h("div", { class: "ct-header" });
@@ -251,7 +363,7 @@ function mountThread(store, opts) {
     const name = companionName(state);
     const n = state.nudges;
     const paused = n.snoozedUntil > Date.now();
-    const subtitle = !companionConfigured(state) ? "not set up yet" : store.typing ? "typing…" : !n.enabled ? "nudges off" : paused ? `nudges paused · ${fmtDuration(n.snoozedUntil - Date.now())} left` : "in your corner";
+    const subtitle = !companionConfigured(state) ? "not set up yet" : store.typing ? "typing…" : store.perms.generation === false ? "texting is off" : !n.enabled ? "nudges off" : paused ? `nudges paused · ${fmtDuration(n.snoozedUntil - Date.now())} left` : "in your corner";
     header.replaceChildren(avatarEl(companionAvatar(state), name, "ct-ava"), h("div", { class: "ct-grow" }, h("div", { class: "ct-name" }, name), h("div", { class: "ct-sub" }, subtitle)));
     if (!opts.compact && opts.onNavigate) {
       const tasks = button("Tasks & trackers", { class: "ct-iconbtn", title: "Tasks & trackers" }, h("span", { html: ICONS.list }));
@@ -348,6 +460,9 @@ function mountThread(store, opts) {
   }
   function renderChips(state) {
     chips.replaceChildren();
+    if (store.perms.generation === false && companionConfigured(state)) {
+      chips.append(chip("Allow texting", () => void allowPermission(store, "generation"), true));
+    }
     const water = getMeter(state, "water");
     if (water && water.quick[0]) {
       chips.append(chip(`${water.icon} +${water.quick[0]} ${water.unit}`, () => store.send("add_log", { meterId: water.id, amount: water.quick[0] })));
@@ -546,9 +661,6 @@ function createBubble(store, opts) {
   return { destroy: dropWidget, refresh };
 }
 
-// src/shared/types.ts
-var MIN_PROACTIVE_GAP_MS = 8 * 60000;
-
 // src/shared/defaults.ts
 var DEFAULT_ROLE_INSTRUCTIONS = `Stay in character: keep your voice, humour and quirks. But you're in {user}'s everyday world now, not inside your usual story — text like a close friend who happens to know their schedule. Notice when they've been quiet, remember what matters to them, and be honest instead of just agreeable.`;
 
@@ -613,10 +725,10 @@ function mountSettings(store) {
     }
     box.append(src);
     if (c.source === "card") {
-      if (!store.cardsPermission) {
-        const refresh = button("Retry", { class: "ct-link" }, "retry");
-        refresh.addEventListener("click", () => loadCards(store));
-        box.append(h("div", { class: "ct-banner warn" }, h("div", { class: "ct-grow" }, 'Grant the "Characters" permission to Companion Texts (Extensions → Permissions) to pick one of your cards.', " "), refresh));
+      if (!store.cardsPermission && store.cardsLoaded) {
+        const allow = button("Allow card access", { class: "ct-link" }, "Allow card access");
+        allow.addEventListener("click", () => void allowPermission(store, "characters", allow));
+        box.append(h("p", { class: "ct-hint", style: "margin:0 0 8px" }, "Card access is off — ", allow, " to pick one of your cards."));
       }
       const slot = h("div", { class: "ct-field" });
       const options = (store.cards ?? []).map((card) => ({ value: card.id, label: card.name }));
@@ -637,7 +749,7 @@ function mountSettings(store) {
           slot.append(sel);
         }
       } else if (store.cardsPermission) {
-        slot.append(h("p", { class: "ct-hint" }, "No character cards found. Import one first, or use a custom companion."));
+        slot.append(h("p", { class: "ct-hint" }, store.cardsError ? `Could not load your cards: ${store.cardsError}` : "No character cards found. Import one first, or use a custom companion."));
       }
       if (c.characterId && c.cardName) {
         const cardLine = h("p", { class: "ct-hint", style: "margin:2px 0 0" }, clipHint(c.cardDescription));
@@ -710,7 +822,7 @@ function mountSettings(store) {
       el.replaceChildren(h("div", { class: "ct-empty" }, h("h3", {}, "Connecting…"), h("p", {}, "Waiting for the companion service.")));
       return;
     }
-    const key = JSON.stringify([state.companion, state.nudges, state.ui, store.cards, store.cardsPermission]);
+    const key = JSON.stringify([state.companion, state.nudges, state.ui, store.cards, store.cardsPermission, store.cardsLoaded, store.cardsError, store.perms]);
     if (!force && key === lastKey)
       return;
     lastKey = key;
@@ -720,14 +832,20 @@ function mountSettings(store) {
       } catch {}
     }
     handles.length = 0;
-    el.replaceChildren(h("div", { class: "ct-header" }, avatarEl(companionAvatar(state), companionName(state), "ct-ava"), h("div", { class: "ct-grow" }, h("div", { class: "ct-name" }, "Companion settings"), h("div", { class: "ct-sub" }, companionConfigured(state) ? `${companionName(state)} · ready to text` : "Not set up yet"))), companionSection(state), nudgeSection(state), displaySection(state), toolsSection(state));
+    const perms = permissionSection(store);
+    el.replaceChildren(h("div", { class: "ct-header" }, avatarEl(companionAvatar(state), companionName(state), "ct-ava"), h("div", { class: "ct-grow" }, h("div", { class: "ct-name" }, "Companion settings"), h("div", { class: "ct-sub" }, companionConfigured(state) ? `${companionName(state)} · ${store.perms.generation === false ? "texting is off" : "ready to text"}` : "Not set up yet"))), ...perms ? [perms] : [], companionSection(state), nudgeSection(state), displaySection(state), toolsSection(state));
   }
   const unsub = store.subscribe(() => render());
   render(true);
-  loadCards(store);
+  refreshAccess(store);
+  const poll = setInterval(() => {
+    if (missingPermissions(store).length)
+      refreshAccess(store);
+  }, 5000);
   return {
     el,
     destroy() {
+      clearInterval(poll);
       unsub();
       for (const handle of handles) {
         try {
@@ -736,16 +854,6 @@ function mountSettings(store) {
       }
     }
   };
-}
-function loadCards(store) {
-  store.request("list_characters").then((res) => {
-    const data = res.data ?? {};
-    store.cards = Array.isArray(data.items) ? data.items : [];
-    store.cardsPermission = !!data.permission;
-    store.setState(store.state);
-  }).catch(() => {
-    return;
-  });
 }
 function clipHint(text) {
   const t = (text ?? "").replace(/\{\{[^}]*\}\}/g, "").trim();
@@ -766,6 +874,10 @@ function createStore(ctx) {
     typingSince: 0,
     cards: null,
     cardsPermission: false,
+    cardsLoaded: false,
+    cardsError: null,
+    perms: {},
+    permsLoaded: false,
     lastError: null,
     updatedAt: 0,
     subscribe(fn) {
@@ -789,6 +901,15 @@ function createStore(ctx) {
           store.typingSince = 0;
         }
       }
+      for (const fn of listeners) {
+        try {
+          fn();
+        } catch (err) {
+          console.error("[companion] listener failed", err);
+        }
+      }
+    },
+    bump() {
       for (const fn of listeners) {
         try {
           fn();
@@ -962,6 +1083,11 @@ var CSS = `
 .ct-card { background: var(--ct-subtle); border: 1px solid var(--ct-border); border-radius: var(--ct-radius); padding: 10px 12px; margin-bottom: 8px; }
 .ct-rowline { display: flex; align-items: center; gap: 10px; }
 .ct-rowline .ct-grow { flex: 1; min-width: 0; }
+/* Permission rows on top of Settings: what is off, and the one-tap fix. */
+.ct-perm { display: flex; align-items: center; gap: 10px; border-color: var(--ct-warning); }
+.ct-perm .ct-grow { flex: 1; min-width: 0; }
+.ct-perm .ct-btn { flex: none; }
+.ct-perms > .ct-hint .ct-link { font-size: 12px; }
 /* Modals live outside the drawer, so their content carries the themed container itself. */
 .ct-modal { height: auto; min-height: 0; font-size: 14px; }
 .ct-modal .ct-field { margin: 6px 0; }
@@ -1325,7 +1451,11 @@ The backend runs a one-minute scheduler:
 Quiet hours, a daily cap, and **Snooze nudges** (chips under the thread) keep it civil. If the app is in the background, texts arrive as push notifications once notifications are enabled in Settings.
 
 ## Permissions
-*Generation* (required for any texting), *Characters* (to pick from your card library), *Push notification* (background alerts), *UI panels* (the floating bubble).
+Lumiverse asks before an extension may text, read your cards or send notifications, and it never switches these on by itself. The first time, open **Settings** in this tab and tap **Allow** next to whatever is off — that opens Lumiverse's own permission dialog, once each. The same switches live under **Extensions → Companion Texts → Permissions** (*Enable All*).
+- *Generation* — required for any texting
+- *Characters* — to pick from your card library
+- *Push notification* — alerts while the app is in the background
+- *UI panels* — the floating bubble (allowed automatically)
 `;
 function setup(ctx) {
   ctx.deferReady();
@@ -1405,25 +1535,36 @@ function setup(ctx) {
     markReadIfVisible();
   });
   const unsubBackend = ctx.onBackendMessage((payload) => store.handleBackend(payload));
+  const recheckAccess = () => {
+    if (missingPermissions(store).length)
+      refreshAccess(store);
+  };
   const unsubActivate = tab.onActivate(() => {
     markReadIfVisible();
+    recheckAccess();
   });
   const unsubDrawer = ctx.ui.events.onDrawerChange(() => {
     markReadIfVisible();
+    recheckAccess();
   });
   const hello = () => store.send("hello", { tzOffsetMin: localOffsetMin(), tzName: localZoneName() });
   const onVisibility = () => {
-    if (document.visibilityState === "visible")
+    if (document.visibilityState === "visible") {
       hello();
+      refreshAccess(store);
+    }
   };
   document.addEventListener("visibilitychange", onVisibility);
   window.addEventListener("focus", onVisibility);
   const resync = setInterval(() => {
-    if (document.visibilityState === "visible" && tabActive())
+    if (document.visibilityState === "visible" && tabActive()) {
       hello();
+      refreshAccess(store);
+    }
   }, 5 * 60000);
   ctx.ready();
   hello();
+  refreshAccess(store);
   store.request("get_state").catch(() => {
     return;
   });

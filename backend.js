@@ -177,6 +177,7 @@ var STATE_SCHEMA = 1;
 var THREAD_SNAPSHOT_LIMIT = 160;
 var THREAD_STORE_LIMIT = 600;
 var MIN_PROACTIVE_GAP_MS = 8 * 60000;
+var PRIVILEGED_NEEDED = ["generation", "characters", "push_notification"];
 
 // src/shared/defaults.ts
 var DEFAULT_ROLE_INSTRUCTIONS = `Stay in character: keep your voice, humour and quirks. But you're in {user}'s everyday world now, not inside your usual story \u2014 text like a close friend who happens to know their schedule. Notice when they've been quiet, remember what matters to them, and be honest instead of just agreeable.`;
@@ -1283,11 +1284,35 @@ async function saveAndBroadcast(userId) {
   await store.save(userId);
   broadcast(userId, state);
 }
+async function granted(permission) {
+  if (spindle.permissions.has(permission))
+    return true;
+  try {
+    return (await spindle.permissions.getGranted()).includes(permission);
+  } catch {
+    return false;
+  }
+}
+async function grantedList() {
+  try {
+    const all = await spindle.permissions.getGranted();
+    if (Array.isArray(all))
+      return PRIVILEGED_NEEDED.filter((p) => all.includes(p));
+  } catch {}
+  return PRIVILEGED_NEEDED.filter((p) => spindle.permissions.has(p));
+}
+function isDenied(err) {
+  return (err instanceof Error ? err.message : String(err)).startsWith("PERMISSION_DENIED:");
+}
+function clipError(err) {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.length > 160 ? `${msg.slice(0, 160)}\u2026` : msg;
+}
 async function refreshCard(state, force) {
   const c = state.companion;
   if (c.source !== "card" || !c.characterId)
     return false;
-  if (!spindle.permissions.has("characters"))
+  if (!await granted("characters"))
     return false;
   if (!force && Date.now() - c.cardFetchedAt < CARD_REFRESH_MS && c.cardName)
     return true;
@@ -1316,7 +1341,7 @@ async function refreshCard(state, force) {
   }
 }
 async function pushIfAway(userId, state, text2) {
-  if (!state.nudges.push || !spindle.permissions.has("push_notification"))
+  if (!state.nudges.push || !await granted("push_notification"))
     return;
   try {
     if (await spindle.users?.isVisible(userId))
@@ -1335,7 +1360,7 @@ async function sendProactive(userId, trigger, opts = {}) {
   busy.add(userId);
   try {
     const state = await store.get(userId);
-    if (!companionConfigured(state) || !spindle.permissions.has("generation"))
+    if (!companionConfigured(state) || !await granted("generation"))
       return;
     await refreshCard(state, false);
     const now = Date.now();
@@ -1371,6 +1396,16 @@ function needsReply(state) {
   }
   return false;
 }
+var TEXTING_OFF_NOTICE = 'Texting is off: allow the "Generation" permission (Companion Texts \u2192 Settings \u2192 Permissions) and they can reply.';
+function isCurrentNotice(state, text2) {
+  for (let i = state.thread.length - 1;i >= 0; i--) {
+    const m = state.thread[i];
+    if (m.role === "user")
+      continue;
+    return m.kind === "system" && m.text === text2;
+  }
+  return false;
+}
 async function runReply(userId) {
   if (busy.has(userId))
     return;
@@ -1380,15 +1415,11 @@ async function runReply(userId) {
       const state = await store.get(userId);
       if (!needsReply(state))
         return;
-      if (!spindle.permissions.has("generation")) {
-        appendMsg(state, {
-          role: "companion",
-          kind: "system",
-          text: 'Enable the "Generation" permission for Companion Texts (Extensions \u2192 Permissions) so they can text back.',
-          at: Date.now(),
-          read: true
-        });
-        await store.save(userId);
+      if (!await granted("generation")) {
+        if (!isCurrentNotice(state, TEXTING_OFF_NOTICE)) {
+          appendMsg(state, { role: "companion", kind: "system", text: TEXTING_OFF_NOTICE, at: Date.now(), read: true });
+          await store.save(userId);
+        }
         broadcast(userId, state);
         return;
       }
@@ -1426,7 +1457,7 @@ async function tick() {
     return;
   ticking = true;
   try {
-    if (!spindle.permissions.has("generation"))
+    if (!await granted("generation"))
       return;
     const users = await store.known();
     for (const userId of users) {
@@ -1547,15 +1578,29 @@ async function handle(raw, userId, session) {
         maybeGreet(userId);
         return;
       }
+      case "get_permissions":
+        return reply(true, { data: { requested: [...PRIVILEGED_NEEDED], granted: await grantedList() } });
+      case "access_changed": {
+        if (await granted("generation")) {
+          failUntil.delete(userId);
+          reply(true);
+          maybeGreet(userId);
+          tick();
+          return;
+        }
+        return reply(true);
+      }
       case "list_characters": {
-        if (!spindle.permissions.has("characters"))
+        if (!await granted("characters"))
           return reply(true, { data: { items: [], permission: false } });
         try {
           const { data } = await spindle.characters.list({ limit: 200 });
           const items = data.map((c) => ({ id: c.id, name: c.name, avatar: c.avatar_url ?? null }));
           return reply(true, { data: { items, permission: true } });
         } catch (err) {
-          return reply(true, { data: { items: [], permission: false, error: String(err) } });
+          if (isDenied(err))
+            return reply(true, { data: { items: [], permission: false } });
+          return reply(true, { data: { items: [], permission: true, error: clipError(err) } });
         }
       }
       case "refresh_card":
@@ -1590,12 +1635,13 @@ async function handle(raw, userId, session) {
 spindle.onFrontendMessage((payload, userId, frontendSessionId) => {
   handle(payload, userId, frontendSessionId);
 });
-spindle.permissions.onChanged(({ permission }) => {
-  if (permission === "generation") {
-    failUntil.clear();
-    if (spindle.permissions.has("generation"))
-      tick();
-  }
+spindle.permissions.onChanged(async ({ permission }) => {
+  if (permission !== "generation" || !await granted("generation"))
+    return;
+  failUntil.clear();
+  for (const userId of await store.known())
+    maybeGreet(userId);
+  tick();
 });
 setInterval(() => void tick(), TICK_MS);
 setTimeout(() => void tick(), 20000);
