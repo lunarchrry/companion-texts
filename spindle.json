@@ -1,0 +1,12 @@
+{
+  "version": "0.1.0",
+  "name": "Companion Texts",
+  "identifier": "companion_texts",
+  "author": "YOUR_NAME_HERE",
+  "github": "https://github.com/YOUR_USERNAME_HERE/companion-texts",
+  "homepage": "https://github.com/YOUR_USERNAME_HERE/companion-texts",
+  "description": "Turns a character card into a companion who texts you: reminders, morning check-ins, recaps, tasks and water trackers.",
+  "permissions": ["generation", "characters", "push_notification", "ui_panels"],
+  "entry_backend": "backend.js",
+  "entry_frontend": "frontend.js"
+}
