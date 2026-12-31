@@ -893,8 +893,8 @@ async function runTool(state, call, now, offsetMin) {
 function isReasoningRejection(err) {
   return /reasoning/i.test(err instanceof Error ? err.message : String(err));
 }
-async function callModel(spindle2, messages, tools, fast) {
-  const base = { type: "quiet", messages, ...tools ? { tools } : {} };
+async function callModel(spindle2, userId, messages, tools, fast) {
+  const base = { type: "quiet", userId, messages, ...tools ? { tools } : {} };
   if (fast) {
     try {
       return await spindle2.generate.quiet({ ...base, reasoning: { source: "off" } });
@@ -942,7 +942,7 @@ async function generateCompanionText(spindle2, state, input) {
   const hist = history(state, now, 24);
   const tools = input.mode === "reply" && state.companion.quickActions ? TOOL_DEFINITIONS : undefined;
   const messages = input.mode === "proactive" ? [{ role: "system", content: system }, ...hist, { role: "user", content: directiveFor(state, input.kind, input.trigger, now, offsetMin) }] : [{ role: "system", content: system }, ...hist];
-  const first = await callModel(spindle2, messages, tools, state.companion.fastReplies);
+  const first = await callModel(spindle2, input.userId, messages, tools, state.companion.fastReplies);
   let changed = false;
   let text2 = first?.content ?? "";
   if (Array.isArray(first?.tool_calls) && first.tool_calls.length) {
@@ -963,7 +963,7 @@ async function generateCompanionText(spindle2, state, input) {
       ...first.reasoning_details ? { reasoning_details: first.reasoning_details } : {}
     };
     const freshSystem = { role: "system", content: buildSystemPrompt(state, now, offsetMin) };
-    const follow = await callModel(spindle2, [freshSystem, ...messages.slice(1), assistant, { role: "user", content: results }], tools, state.companion.fastReplies);
+    const follow = await callModel(spindle2, input.userId, [freshSystem, ...messages.slice(1), assistant, { role: "user", content: results }], tools, state.companion.fastReplies);
     text2 = follow?.content ?? text2;
   }
   return { bubbles: toBubbles(text2, name), changed };
@@ -1308,7 +1308,7 @@ function clipError(err) {
   const msg = err instanceof Error ? err.message : String(err);
   return msg.length > 160 ? `${msg.slice(0, 160)}\u2026` : msg;
 }
-async function refreshCard(state, force) {
+async function refreshCard(userId, state, force) {
   const c = state.companion;
   if (c.source !== "card" || !c.characterId)
     return false;
@@ -1317,7 +1317,7 @@ async function refreshCard(state, force) {
   if (!force && Date.now() - c.cardFetchedAt < CARD_REFRESH_MS && c.cardName)
     return true;
   try {
-    const card = await spindle.characters.get(c.characterId);
+    const card = await spindle.characters.get(c.characterId, userId);
     if (!card) {
       c.cardName = null;
       c.cardAvatar = null;
@@ -1362,10 +1362,10 @@ async function sendProactive(userId, trigger, opts = {}) {
     const state = await store.get(userId);
     if (!companionConfigured(state) || !await granted("generation"))
       return;
-    await refreshCard(state, false);
+    await refreshCard(userId, state, false);
     const now = Date.now();
     const kind = opts.greeting ? "greeting" : trigger.kind;
-    const res = await generateCompanionText(spindle, state, { mode: "proactive", kind, trigger, now });
+    const res = await generateCompanionText(spindle, state, { mode: "proactive", kind, trigger, now, userId });
     if (res.bubbles.length) {
       res.bubbles.forEach((b, i) => appendMsg(state, { role: "companion", text: b, at: now + i * 1500, kind, read: false }));
     }
@@ -1423,10 +1423,10 @@ async function runReply(userId) {
         broadcast(userId, state);
         return;
       }
-      await refreshCard(state, false);
+      await refreshCard(userId, state, false);
       const now = Date.now();
       try {
-        const res = await generateCompanionText(spindle, state, { mode: "reply", kind: "chat", now });
+        const res = await generateCompanionText(spindle, state, { mode: "reply", kind: "chat", now, userId });
         res.bubbles.forEach((b, i) => appendMsg(state, { role: "companion", text: b, at: now + i * 1200, kind: "chat", read: false }));
       } catch (err) {
         appendMsg(state, { role: "companion", kind: "system", text: describeFailure(err), at: now, read: true });
@@ -1563,7 +1563,7 @@ async function handle(raw, userId, session) {
         const patch = msg.patch ?? {};
         const result = applySettingsPatch(state, patch);
         if (result.cardChanged) {
-          await refreshCard(state, true);
+          await refreshCard(userId, state, true);
           await store.save(userId);
           broadcast(userId, state);
           reply(true);
@@ -1594,7 +1594,7 @@ async function handle(raw, userId, session) {
         if (!await granted("characters"))
           return reply(true, { data: { items: [], permission: false } });
         try {
-          const { data } = await spindle.characters.list({ limit: 200 });
+          const { data } = await spindle.characters.list({ limit: 200, userId });
           const items = data.map((c) => ({ id: c.id, name: c.name, avatar: c.avatar_url ?? null }));
           return reply(true, { data: { items, permission: true } });
         } catch (err) {
@@ -1604,7 +1604,7 @@ async function handle(raw, userId, session) {
         }
       }
       case "refresh_card":
-        await refreshCard(state, true);
+        await refreshCard(userId, state, true);
         await store.save(userId);
         broadcast(userId, state);
         return reply(true);
